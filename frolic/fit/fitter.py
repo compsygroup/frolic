@@ -18,7 +18,7 @@ import torch
 
 from frolic.config import FitConfig, PersonConfig
 from frolic.fit.anny_model import Body, joint_weights
-from frolic.fit.biomech import BiomechConstraints, BiomechSettings, leg_ik_init, rest_offsets
+from frolic.fit.biomech import BiomechConstraints, BiomechSettings, leg_ik_init, rest_offsets, swing_twist
 from frolic.fit.filters import bridge_single_view, fill_interp, jumpy, smooth_series, soft_fade, speed_weights
 from frolic.fit.root import RootParam, geodesic_acceleration
 from frolic.fit.shape import (
@@ -63,6 +63,7 @@ class FitInputs:
     sam_verts: np.ndarray | None = None  # (N, V, 3) posed SAM 3D Body vertices
     cuts: list[int] = field(default_factory=list)
     person: PersonConfig | None = None
+    contact: np.ndarray | None = None  # (N,) bool, another person's wrist within fit.contact_m
 
 
 @dataclass
@@ -122,11 +123,37 @@ class PersonFitter:
     def _skel(self, pl, root: RootParam, roottr, rv, segv):
         return self.body.skeleton(torch.sigmoid(pl), root.matrices()[: len(rv)], roottr, rv, self._seg(segv))
 
+    def _smooth_term(self, rv, root, roottr, ws_t, cuts) -> torch.Tensor:
+        """Acceleration penalty in units of w_smooth: limbs x1, trunk bones and root x w_smooth_core / w_smooth."""
+        cfg = self.cfg
+        core = 1.0 if cfg.w_smooth_core is None or cfg.w_smooth <= 0 else cfg.w_smooth_core / cfg.w_smooth
+        bw = None
+        if core != 1.0:
+            bw = torch.tensor(
+                [core if b.startswith(("spine", "neck", "head")) else 1.0 for b in self.body.posed_bones], device=self.dev
+            )
+        return self._acc(rv, ws_t, cuts, bw) + core * (
+            geodesic_acceleration(root.matrices(), ws_t) + 10 * self._acc(roottr, ws_t, cuts)
+        )
+
+    def _contact_spine(self, rv: torch.Tensor, cm: torch.Tensor | None) -> torch.Tensor:
+        """Penalty on spine-chain twist / side bend beyond fit.contact_spine_deg on contact frames (cm: (N,) float)."""
+        cfg = self.cfg
+        if cm is None or cfg.contact_spine_deg is None or not bool(cm.any()):
+            return rv.new_zeros(())
+        sp = [i for i, b in enumerate(self.body.posed_bones) if b.startswith("spine")]
+        _, bend, tw = swing_twist(rv[:, sp])
+        lim = np.radians(cfg.contact_spine_deg)
+        ex = torch.relu(tw.sum(1).abs() - lim).pow(2) + torch.relu(bend.sum(1).abs() - lim).pow(2)
+        return cfg.w_contact_spine * (cm[: len(ex)] * ex).sum() / cm.sum().clamp_min(1)
+
     def _seg(self, segv: torch.Tensor) -> torch.Tensor:
         return segv if self.seg_labels else torch.zeros(0, device=self.dev)
 
-    def _acc(self, q: torch.Tensor, ws: torch.Tensor, cuts: list[int]) -> torch.Tensor:
+    def _acc(self, q: torch.Tensor, ws: torch.Tensor, cuts: list[int], bone_w: torch.Tensor | None = None) -> torch.Tensor:
         d = (q[2:] - 2 * q[1:-1] + q[:-2]).pow(2)
+        if bone_w is not None:
+            d = d * bone_w.view(1, -1, *([1] * (d.dim() - 2)))
         if cuts:
             m = torch.ones(len(d), device=self.dev)
             for c in cuts:
@@ -269,6 +296,11 @@ class PersonFitter:
         fixed.apply(pl, self.labels)
         free_mask = fixed.mask(self.labels, dev)
         build_idx = [self.labels.index(k) for k in ("weight", "muscle") if k in self.labels and k not in fixed.values]
+        cm_t = (
+            torch.tensor(np.asarray(inp.contact[: len(X)], np.float32), device=dev)
+            if inp.contact is not None and self.cfg.contact_spine_deg is not None
+            else None
+        )
         segv = torch.zeros(len(self.seg_labels), device=dev)
         rr, tr = self._root_init(X, pl, segv)
 
@@ -343,11 +375,7 @@ class PersonFitter:
                 o = self._skel(pl, root, roottr, rv, segv)
                 r = torch.linalg.norm(o.points - Xt, dim=-1)
                 data = (Mk * hub(r)).sum() / Mk.sum()
-                smooth = (
-                    self._acc(rv, ws_t, cuts)
-                    + geodesic_acceleration(root.matrices(), ws_t)
-                    + 10 * self._acc(roottr, ws_t, cuts)
-                )
+                smooth = self._smooth_term(rv, root, roottr, ws_t, cuts)
                 loss = data + cfg.w_smooth * smooth + 1e-3 * rv.pow(2).mean() + 1e-3 * pl.pow(2).mean()
                 if cfg.w_build_prior > 0 and build_idx:
                     loss = loss + cfg.w_build_prior * pl[build_idx].pow(2).sum()
@@ -355,6 +383,7 @@ class PersonFitter:
                     loss = loss + cfg.w_segment * torch.tanh(segv).pow(2).sum() + cfg.w_length * len_loss(o)
                 if bm is not None:
                     loss = loss + bm(rv, o.heads, o.surf[:, MHR70_SOLE])
+                loss = loss + self._contact_spine(rv, cm_t)
                 if not torch.isfinite(loss):
                     opt.zero_grad()
                     continue
@@ -481,6 +510,11 @@ class PersonFitter:
         diag: dict,
     ) -> None:
         cfg, dev, fps, N = self.cfg, self.dev, self.fps, len(X)
+        cm_t = (
+            torch.tensor(np.asarray(inp.contact[:N], np.float32), device=dev)
+            if inp.contact is not None and cfg.contact_spine_deg is not None
+            else None
+        )
         kp = smooth_series(np.asarray(inp.sam_kp, np.float32)[:N], fps, cfg.sam_euro_min_hz, cfg.sam_euro_beta, cuts)
         kb, ks = kp[:, SAM_BODY_KP], kp[:, SAM_SURF_KP]
         ours = X[:, SAM_BODY_JOINTS]
@@ -495,6 +529,11 @@ class PersonFitter:
         badf = ~np.isfinite(kp[:, 0, 0]) | (np.isfinite(dh) & (dh > cfg.sam_body_gate_m))
         wb[badf] = 0
         ws[badf] = 0
+        if inp.contact is not None and cfg.sam_contact_weight != 1.0:
+            cm = np.asarray(inp.contact[: len(wb)], bool)
+            wb[cm] *= cfg.sam_contact_weight
+            ws[cm] *= cfg.sam_contact_weight
+            log.info("%s: %d contact frames -> SAM 3D Body weight x%.2f", pid, int(cm.sum()), cfg.sam_contact_weight)
         log.info(
             "%s: SAM frames dropped whole %d (%.1f%%); body keypoints used %.0f%%, face/feet %.0f%%",
             pid,
@@ -547,16 +586,13 @@ class PersonFitter:
                 loss = loss + cfg.w_hand * (
                     Wh * hub(torch.linalg.norm((o.hand - o.hand_wrist) - Sh, dim=-1))
                 ).sum() / Wh.sum().clamp_min(1)
-            loss = loss + cfg.w_smooth * (
-                self._acc(rv, ws_t, cuts)
-                + geodesic_acceleration(root.matrices(), ws_t)
-                + 10 * self._acc(roottr, ws_t, cuts)
-            )
+            loss = loss + cfg.w_smooth * self._smooth_term(rv, root, roottr, ws_t, cuts)
             loss = loss + 1e-3 * rv.pow(2).mean()
             if len(fingers):
                 loss = loss + 1e-2 * rv[:, fingers].pow(2).mean()
             if bm is not None:
                 loss = loss + bm(rv, o.heads, o.surf[:, MHR70_SOLE])
+            loss = loss + self._contact_spine(rv, cm_t)
             if Sd is not None:
                 loss = (
                     loss
@@ -638,6 +674,8 @@ class PersonFitter:
         Sd_np = np.stack([np.asarray(SV[i], np.float32)[corr] for i in range(N)]).astype(np.float32)
         Sd_np = smooth_series(Sd_np, self.fps, cfg.sam_euro_min_hz, cfg.sam_euro_beta, cuts)
         wdf = soft_fade((~badf & np.isfinite(Sd_np[:, :, 0]).all(1)).astype(np.float32), self.nfade)
+        if inp.contact is not None and cfg.sam_contact_weight != 1.0:
+            wdf = wdf * np.where(np.asarray(inp.contact[: len(wdf)], bool), cfg.sam_contact_weight, 1.0).astype(np.float32)
         Wd = torch.tensor(wdf, device=dev)[:, None] * torch.tensor(keep, dtype=torch.float32, device=dev)[None]
         log.info(
             "%s: dense %d/%d vertices (match median %.1f cm, from %d frames)",

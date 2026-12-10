@@ -15,6 +15,7 @@ from frolic.fit.fitter import FitInputs, PersonFitter
 from frolic.io.tracks import Tracks
 from frolic.io.workdir import WorkDir
 from frolic.log import get_logger
+from frolic.skeleton import J
 
 log = get_logger(__name__)
 
@@ -42,8 +43,27 @@ def load_sam_inputs(mhr_dir: Path, pid: str, n_frames: int) -> tuple[np.ndarray 
     return kp[:n_frames], verts
 
 
+def contact_frames(X: np.ndarray, all_tracks: Tracks | None, pid: str, dist_m: float) -> np.ndarray | None:
+    """(N,) True where any joint of X is within dist_m of another tracked person's wrist (same frame grid only)."""
+    if dist_m <= 0 or all_tracks is None or all_tracks.n_frames != len(X):
+        return None
+    wr = [J["wrist_l"], J["wrist_r"]]
+    out = np.zeros(len(X), bool)
+    for k, other in enumerate(all_tracks.ids):
+        if other == pid:
+            continue
+        W = all_tracks.xyz[k][:, wr]
+        with np.errstate(all="ignore"):
+            d = np.linalg.norm(X[:, :, None, :] - W[:, None, :, :], axis=-1).reshape(len(X), -1)
+        out |= np.nan_to_num(np.nanmin(np.where(np.isfinite(d), d, np.inf), axis=1), nan=np.inf) < dist_m
+    log.info("fit: %s within %.2f m of another person's wrist in %d frames", pid, dist_m, int(out.sum()))
+    return out
+
+
 def run(cfg: FrolicConfig, work: WorkDir) -> dict[str, Any]:
     tracks = Tracks.load(work.fit_input_tracks)
+    full = work.stage_dir("track") / "tracks.npz"
+    all_tracks = Tracks.load(full) if cfg.fit.contact_m > 0 and full.exists() else None
     out_dir = work.stage_dir("fit")
     dev = pick_device(cfg.fit.device)
     fps = cfg.fit_fps
@@ -61,7 +81,8 @@ def run(cfg: FrolicConfig, work: WorkDir) -> dict[str, Any]:
     for k, pid in enumerate(tracks.ids):
         sam_kp, sam_verts = load_sam_inputs(mhr_dir, pid, tracks.n_frames) if cfg.sam3d.enabled else (None, None)
         inp = FitInputs(
-            tracks.xyz[k], tracks.single_view[k], tracks.observed[k], sam_kp, sam_verts, cuts, cfg.people.get(pid)
+            tracks.xyz[k], tracks.single_view[k], tracks.observed[k], sam_kp, sam_verts, cuts, cfg.people.get(pid),
+            contact=contact_frames(tracks.xyz[k], all_tracks, pid, cfg.fit.contact_m),
         )
         res = fitter.fit(inp, pid)
         if res is None:

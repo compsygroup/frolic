@@ -236,6 +236,11 @@ Anny body fit (shape, pose, biomechanics, root continuity, single-view weighting
 | `fit.ankle_bias` | `bool` | `True` |  |
 | `fit.ankle_bias_max` | `float` | `0.06` | cap (m) on the shin-target ankle bias |
 | `fit.w_smooth` | `float` | `2.0` |  |
+| `fit.w_smooth_core` | `float or None` | `None` | smoothness weight for the trunk (spine, neck, head) and the root rotation/translation; None = w_smooth. Lets the limbs keep a light w_smooth (fast hand movements) while the trunk stays steady (2026-12-07) |
+| `fit.contact_m` | `float` | `0.0` | a frame is 'in contact' when any of this person's joints is within this distance (m) of another tracked person's wrist (e.g. a child held by a parent); 0 = off |
+| `fit.contact_spine_deg` | `float or None` | `None` | on contact frames, extra penalty when the spine chain's axial twist or side bend exceeds this (deg); None = off. Held children: SAM 3D Body and the tracked torso both get pulled by the adult's body |
+| `fit.w_contact_spine` | `float` | `5.0` |  |
+| `fit.sam_contact_weight` | `float` | `1.0` | SAM 3D Body weight on contact frames (its crop then also shows the other person); 1 = unchanged |
 | `fit.smooth_v0` | `float` | `0.4` |  |
 | `fit.smooth_floor` | `float` | `0.25` |  |
 | `fit.sam_euro_min_hz` | `float` | `0.5` |  |

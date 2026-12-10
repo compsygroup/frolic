@@ -267,6 +267,25 @@ class FitConfig(Strict):
     ankle_bias: bool = True
     ankle_bias_max: float = Field(0.06, description="cap (m) on the shin-target ankle bias")
     w_smooth: float = 2.0
+    w_smooth_core: float | None = Field(
+        None,
+        description="smoothness weight for the trunk (spine, neck, head) and the root rotation/translation; None = w_smooth. "
+        "Lets the limbs keep a light w_smooth (fast hand movements) while the trunk stays steady (2026-12-07)",
+    )
+    contact_m: float = Field(
+        0.0,
+        description="a frame is 'in contact' when any of this person's joints is within this distance (m) of another tracked "
+        "person's wrist (e.g. a child held by a parent); 0 = off",
+    )
+    contact_spine_deg: float | None = Field(
+        None,
+        description="on contact frames, extra penalty when the spine chain's axial twist or side bend exceeds this (deg); "
+        "None = off. Held children: SAM 3D Body and the tracked torso both get pulled by the adult's body",
+    )
+    w_contact_spine: float = 5.0
+    sam_contact_weight: float = Field(
+        1.0, description="SAM 3D Body weight on contact frames (its crop then also shows the other person); 1 = unchanged"
+    )
     smooth_v0: float = 0.4
     smooth_floor: float = 0.25
     sam_euro_min_hz: float = 0.5
