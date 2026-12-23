@@ -260,6 +260,20 @@ class FitConfig(Strict):
         description="pull of the weight and muscle sliders (logit) toward the population middle when no mass is given; "
         "0 = off. Without it weight absorbs joint-spacing mismatches (adults 0.97, 3 y 0.96, 2026-11-09)",
     )
+    build_from_sam_volume: Literal["off", "adults", "all"] = Field(
+        "off",
+        description="set the weight and muscle sliders so that the body's mass equals density x the volume of the SAM 3D "
+        "Body mesh (grid search, as for a given weight_kg), instead of the gradient fit to the SAM surface, which mostly "
+        "stays at its start value. 'adults': only people with age_years >= 18, or without an age and a fitted stature of "
+        "at least sam_volume_adult_stature_m; 'all': everyone without weight_kg. Evidence (2026-12-21): three adults with "
+        "measured mass 85 / 56 / 68 kg -> SAM volume 86 / 52 / 83 kg, gradient fit 54 / 48 / 47 kg; one 11-year-old "
+        "measured 38.9 kg -> SAM volume 59 kg, so children are left out by 'adults'. Give age_years where it is known: seated adults have been fitted as short as "
+        "1.30 m, which the stature rule reads as a child. The pose stays defined in the stage-1 bone frames, because "
+        "Anny's rest bone frames turn with the build (thigh up to 30 deg)",
+    )
+    sam_volume_adult_stature_m: float = Field(
+        1.45, description="build_from_sam_volume = 'adults': stature (m) that counts as adult when no age_years is given"
+    )
     segments: bool = True
     w_segment: float = 0.002
     w_length: float = 5.0

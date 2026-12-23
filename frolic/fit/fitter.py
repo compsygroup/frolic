@@ -64,6 +64,7 @@ class FitInputs:
     cuts: list[int] = field(default_factory=list)
     person: PersonConfig | None = None
     contact: np.ndarray | None = None  # (N,) bool, another person's wrist within fit.contact_m
+    sam_faces: np.ndarray | None = None  # (F, 3) triangles of sam_verts (needed for fit.build_from_sam_volume)
 
 
 @dataclass
@@ -165,7 +166,9 @@ class PersonFitter:
         if not self.cfg.biomech.enabled:
             return None
         with torch.no_grad():
-            H0, _, RV0 = self.body.rest(torch.sigmoid(pl).detach(), self._seg(segv.detach()))
+            # after build_from_sam_volume: limits and collision capsules keep the stage-1 build (soft tissue compresses)
+            ref = getattr(self, "_bm_pl", None)
+            H0, _, RV0 = self.body.rest(torch.sigmoid(pl if ref is None else ref).detach(), self._seg(segv.detach()))
         age = float(torch.sigmoid(pl)[self.labels.index("age")])
         return BiomechConstraints(
             self.body.bone_labels,
@@ -267,6 +270,8 @@ class PersonFitter:
     # ------------------------------------------------------------------------------------------------ main
     def fit(self, inp: FitInputs, pid: str = "") -> FitResult | None:
         cfg, dev, fps = self.cfg, self.dev, self.fps
+        self.body.clear_pose_frames()
+        self._bm_pl = None
         X_in = np.asarray(inp.X, np.float32)
         N = len(X_in)
         SVF = np.zeros(N, bool) if inp.single_view is None else np.asarray(inp.single_view, bool).copy()
@@ -397,6 +402,7 @@ class PersonFitter:
         self._apply_fixed_size(pl, segv, fixed, pid)
 
         diag: dict = {}
+        self._apply_sam_volume(pl, segv, fixed, inp, pid, diag)
         sam_used = False
         if inp.sam_kp is not None:
             self._stage2(inp, pid, pl, segv, root, roottr, rv, X, Xt, SVF, ws_t, cuts, fixed, diag)
@@ -490,6 +496,57 @@ class PersonFitter:
                 pl[self.labels.index("muscle")] = logit(mv)
                 fixed.values["weight"], fixed.values["muscle"] = wv, mv
                 log.info("%s: mass %.1f kg -> weight %.2f, muscle %.2f (%.1f kg)", pid, fixed.weight_kg, wv, mv, ms)
+
+    def _sam_volume_mass(self, inp: FitInputs, max_frames: int = 60) -> tuple[float, float, int]:
+        """(mass kg, IQR / median of the volume, frames used) from the posed SAM 3D Body mesh; NaN when unusable."""
+        SV, F = inp.sam_verts, np.asarray(inp.sam_faces, np.int64)
+        n = min(len(SV), len(inp.X))
+        vols = []
+        for i in np.unique(np.linspace(0, n - 1, min(n, max_frames)).astype(int)):  # evenly over the whole recording
+            V = np.asarray(SV[i], np.float64)
+            if not np.isfinite(V).all():
+                continue
+            vols.append(abs(float(np.einsum("ij,ij->i", V[F[:, 0]], np.cross(V[F[:, 1]], V[F[:, 2]])).sum()) / 6))
+        if len(vols) < 5:
+            return np.nan, np.nan, len(vols)
+        med = float(np.median(vols))
+        spread = float(np.subtract(*np.percentile(vols, [75, 25])) / max(med, 1e-9))
+        return med * self.cfg.density_kg_m3, spread, len(vols)
+
+    def _apply_sam_volume(self, pl: torch.Tensor, segv: torch.Tensor, fixed: FixedPhenotype, inp: FitInputs, pid: str, diag: dict) -> None:
+        """Body build (weight, muscle) from the volume of the SAM 3D Body mesh; then stage 2 keeps it fixed."""
+        cfg = self.cfg
+        if cfg.build_from_sam_volume == "off" or inp.sam_verts is None or inp.sam_faces is None:
+            return
+        if fixed.weight_kg is not None or "weight" in fixed.values:
+            return
+        stature = self._stature(torch.sigmoid(pl), segv)
+        if cfg.build_from_sam_volume == "adults":
+            age = inp.person.age_years if inp.person is not None else None
+            adult = age >= 18 if age is not None else stature >= cfg.sam_volume_adult_stature_m
+            if not adult:
+                log.info("%s: build from SAM volume skipped (not an adult: age %s, stature %.2f m)", pid, age, stature)
+                return
+        mass, spread, nfr = self._sam_volume_mass(inp)
+        if not np.isfinite(mass) or spread > 0.15:
+            log.warning("%s: build from SAM volume skipped (%d frames, volume spread %.2f)", pid, nfr, spread)
+            return
+        with torch.no_grad():
+            ph0 = torch.sigmoid(pl).detach().clone()
+            wv, mv, ms = weight_muscle_for_mass(lambda p: self._mesh_mass(p, segv), ph0, self.labels, mass)
+            self._bm_pl = pl.detach().clone()
+            pl[self.labels.index("weight")] = logit(wv)
+            pl[self.labels.index("muscle")] = logit(mv)
+            turn = self.body.set_pose_frames(ph0, torch.sigmoid(pl).detach(), self._seg(segv.detach()))
+        fixed.values["weight"], fixed.values["muscle"] = wv, mv
+        diag["sam_volume_mass_kg"] = round(mass, 1)
+        diag["build_mass_kg"] = round(ms, 1)
+        diag["build_frame_turn_deg"] = round(turn, 1)
+        log.info("%s: rest bone frames turn up to %.1f deg with the new build; pose kept in the stage-1 frames", pid, turn)
+        log.info(
+            "%s: SAM 3D Body volume %.1f L (%d frames, spread %.2f) -> %.1f kg -> weight %.2f, muscle %.2f (%.1f kg)",
+            pid, mass / cfg.density_kg_m3 * 1000, nfr, spread, mass, wv, mv, ms,
+        )  # fmt: skip
 
     # ------------------------------------------------------------------------------------------------ stage 2
     def _stage2(
@@ -701,6 +758,9 @@ class PersonFitter:
             bm = self._make_bm(pl, segv)
             if bm is not None:
                 report = bm.report(rv, o.heads)
+            # saved rotations are in the body's own rest frames, so phenotype + rotvecs reproduce the pose anywhere
+            rv = self.body.own_frame_rotvecs(rv)
+            self.body.clear_pose_frames()
         with np.errstate(all="ignore"):
             diag["joint_err_median_m"] = float(np.nanmedian(err)) if np.isfinite(err).any() else None
             diag["joint_err_p90_m"] = float(np.nanpercentile(err, 90)) if np.isfinite(err).any() else None

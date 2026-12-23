@@ -80,9 +80,12 @@ def run(cfg: FrolicConfig, work: WorkDir) -> dict[str, Any]:
             (out_dir / f"{stale.stem}_verts.npy").unlink(missing_ok=True)
     for k, pid in enumerate(tracks.ids):
         sam_kp, sam_verts = load_sam_inputs(mhr_dir, pid, tracks.n_frames) if cfg.sam3d.enabled else (None, None)
+        ff = mhr_dir / "faces.npy"
+        sam_faces = np.load(ff) if sam_verts is not None and ff.exists() else None
         inp = FitInputs(
             tracks.xyz[k], tracks.single_view[k], tracks.observed[k], sam_kp, sam_verts, cuts, cfg.people.get(pid),
             contact=contact_frames(tracks.xyz[k], all_tracks, pid, cfg.fit.contact_m),
+            sam_faces=sam_faces,
         )
         res = fitter.fit(inp, pid)
         if res is None:

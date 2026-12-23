@@ -248,6 +248,34 @@ def test_fixed_height_is_honoured(body):
 
 
 @pytest.mark.slow
+def _box(size: tuple[float, float, float], centre: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    v = np.array(list(itertools.product((-0.5, 0.5), repeat=3))) * np.array(size) + centre
+    f = np.array([[0, 1, 3], [0, 3, 2], [4, 6, 7], [4, 7, 5], [0, 4, 5], [0, 5, 1], [2, 3, 7], [2, 7, 6], [0, 2, 6], [0, 6, 4], [1, 5, 7], [1, 7, 3]])
+    return v, f
+
+
+def test_build_follows_sam_volume(body, turning_walker):
+    X = turning_walker
+    v, f = _box((0.5, 0.4, 0.4), np.zeros(3))  # 80 L -> 80.8 kg at 1010 kg/m3
+    sam_verts = np.stack([v + np.nan_to_num(x[J["pelvis"]]) for x in X]).astype(np.float32)
+    sam_kp = np.full((len(X), 70, 3), np.nan, np.float32)
+    off = PersonFitter(body, FitConfig(device="cpu", iters=30, dense=False), FPS)
+    assert "sam_volume_mass_kg" not in off.fit(FitInputs(X, sam_kp=sam_kp, sam_verts=sam_verts, sam_faces=f)).diagnostics
+    fitter = PersonFitter(body, FitConfig(device="cpu", iters=30, dense=False, build_from_sam_volume="all"), FPS)
+    mass, spread, n = fitter._sam_volume_mass(FitInputs(X, sam_verts=sam_verts, sam_faces=f))
+    assert mass == pytest.approx(80.8, abs=0.1) and spread < 1e-3 and n >= 5
+    res = fitter.fit(FitInputs(X, sam_kp=sam_kp, sam_verts=sam_verts, sam_faces=f))
+    assert res.diagnostics["sam_volume_mass_kg"] == pytest.approx(80.8, abs=0.1)
+    # a given weight wins; children are left out in "adults" mode
+    res = fitter.fit(FitInputs(X, sam_kp=sam_kp, sam_verts=sam_verts, sam_faces=f, person=PersonConfig(weight_kg=60.0)))
+    assert "sam_volume_mass_kg" not in res.diagnostics
+    adults = PersonFitter(body, FitConfig(device="cpu", iters=30, dense=False, build_from_sam_volume="adults"), FPS)
+    res = adults.fit(FitInputs(X, sam_kp=sam_kp, sam_verts=sam_verts, sam_faces=f, person=PersonConfig(age_years=6.0)))
+    assert "sam_volume_mass_kg" not in res.diagnostics
+    res = adults.fit(FitInputs(X, sam_kp=sam_kp, sam_verts=sam_verts, sam_faces=f, person=PersonConfig(age_years=30.0)))
+    assert "sam_volume_mass_kg" in res.diagnostics
+
+
 def test_real_anny_body_fits_synthetic_walker(tmp_path):
     pytest.importorskip("anny")
     body = make_body("anny", torch.device("cpu"), cache_dir=tmp_path, dense_n=100)

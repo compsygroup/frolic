@@ -77,6 +77,12 @@ class Body(Protocol):
 
     def age_from_years(self, years: float) -> float: ...
 
+    def set_pose_frames(self, pheno_ref: torch.Tensor, pheno: torch.Tensor, seg: torch.Tensor) -> float: ...
+
+    def clear_pose_frames(self) -> None: ...
+
+    def own_frame_rotvecs(self, rv: torch.Tensor) -> torch.Tensor: ...
+
 
 def _point(heads: torch.Tensor, tails: torch.Tensor, idx: dict[str, int], bone: str, end: str) -> torch.Tensor:
     return (heads if end == "h" else tails)[..., idx[bone], :]
@@ -166,6 +172,32 @@ class AnnyBody:
             local_changes=local,
         )
 
+    def set_pose_frames(self, pheno_ref: torch.Tensor, pheno: torch.Tensor, seg: torch.Tensor) -> float:
+        """Keep the local rotations defined in the rest bone frames of the build pheno_ref while the body has the build pheno.
+
+        Anny's rest bone frames turn about the bone axis with weight and muscle (thigh: up to 30 deg at high weight and low
+        muscle). The joint limits take local x as the flexion axis, so a build set after stage 1 must not move the frames.
+        Returns the largest frame change in degrees. Lasts until clear_pose_frames()."""
+        with torch.no_grad():
+            Pr = self.m.get_rest_bone_poses(self._coeffs(pheno_ref, seg))[2][0][self.posed_idx, :3, :3]
+            Pc = self.m.get_rest_bone_poses(self._coeffs(pheno, seg))[2][0][self.posed_idx, :3, :3]
+            C = Pr.transpose(-1, -2) @ Pc
+        self.pose_frames = C
+        cos = ((C.diagonal(dim1=-2, dim2=-1).sum(-1) - 1) / 2).clamp(-1, 1)
+        return float(torch.rad2deg(torch.arccos(cos)).max())
+
+    def clear_pose_frames(self) -> None:
+        self.pose_frames = None
+
+    def own_frame_rotvecs(self, rv: torch.Tensor) -> torch.Tensor:
+        """The same pose as local rotations in the body's own rest frames (what skin() and skeleton() take without pose frames)."""
+        return rv if getattr(self, "pose_frames", None) is None else roma.rotmat_to_rotvec(self._delta(rv))
+
+    def _delta(self, rv: torch.Tensor) -> torch.Tensor:
+        R = roma.rotvec_to_rotmat(rv)
+        C = getattr(self, "pose_frames", None)
+        return R if C is None else C.transpose(-1, -2) @ R @ C
+
     def rest(self, pheno: torch.Tensor, seg: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         c = self._coeffs(pheno, seg)
         H0, T0, _ = self.m.get_rest_bone_poses(c)
@@ -185,7 +217,7 @@ class AnnyBody:
         H0, T0, P0 = m.get_rest_bone_poses(c)
         H0, T0, P0 = H0.expand(N, -1, -1), T0.expand(N, -1, -1), P0.expand(N, -1, -1, -1)
         Dm = torch.eye(4, device=dev).expand(N, B, 4, 4).clone()
-        Dm[:, self.posed_idx, :3, :3] = roma.rotvec_to_rotmat(rv)
+        Dm[:, self.posed_idx, :3, :3] = self._delta(rv)
         rest_root = roma.Rigid.from_homogeneous(P0[:, 0])
         base = rest_root.inverse().to_homogeneous()
         root = torch.eye(4, device=dev).expand(N, 4, 4).clone()
@@ -211,7 +243,7 @@ class AnnyBody:
     ) -> torch.Tensor:
         m, dev, n, B = self.m, self.device, rv.shape[0], self.n_bones
         Dm = torch.eye(4, device=dev).expand(n, B, 4, 4).clone()
-        Dm[:, self.posed_idx, :3, :3] = roma.rotvec_to_rotmat(rv)
+        Dm[:, self.posed_idx, :3, :3] = self._delta(rv)
         Dm[:, 0, :3, :3] = rootR
         Dm[:, 0, :3, 3] = roottr
         ph = {k: pheno[i].expand(n) for i, k in enumerate(self.phenotype_labels)}
@@ -400,6 +432,15 @@ class MockBody:
         L = (T - H).norm(dim=-1)[self._v_bone]
         r = self._v_r * s
         return torch.stack([r * torch.cos(self._v_ang), self._v_t * L, r * torch.sin(self._v_ang)], -1)
+
+    def set_pose_frames(self, pheno_ref: torch.Tensor, pheno: torch.Tensor, seg: torch.Tensor) -> float:
+        return 0.0  # the stick figure's bone frames do not depend on the build
+
+    def clear_pose_frames(self) -> None:
+        pass
+
+    def own_frame_rotvecs(self, rv: torch.Tensor) -> torch.Tensor:
+        return rv
 
     def _stature_scale(self, pheno: torch.Tensor) -> torch.Tensor:
         return (0.9 + 1.0 * pheno[4]) * (0.4 + 0.6 * pheno[1])
